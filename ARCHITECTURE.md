@@ -44,7 +44,7 @@ Every page goes through layout, then one VLM call that takes the full page image
 - **Peak memory:** 327 to 342 MB for `api` and `worker`, without the mock (target 500 MB).
 - **Failed jobs during 429s:** none, because a 429 never counts as a failed attempt.
 - **50-node tree comparison:** 9 ms through `/evaluate`, or 31 ms for the slowest shape we found (target 100 ms).
-- **First event on the stream:** 38 to 75 ms after the job is saved (target 200 ms), 281 ms on a busy machine, and once 287 ms, unexplained. It carries the page count, as the VLM needs 1.5 to 3 s.
+- **First event on the stream:** 38 to 77 ms after the job is saved (target 200 ms), 281 ms on a busy machine, and once 287 ms, unexplained. It carries the page count, as the VLM needs 1.5 to 3 s.
 
 ## 2. Queue and state machine
 
@@ -53,12 +53,12 @@ stateDiagram-v2
   direction LR
   [*] --> waiting_layout
   waiting_layout --> waiting_vlm: layout ok
-  waiting_layout --> failed: 8 failed attempts
+  waiting_layout --> failed: 8 failed attempts, or page refused
   waiting_vlm --> done: VLM ok
-  waiting_vlm --> degraded: 3 failed attempts, or VLM down over 2 min
+  waiting_vlm --> degraded: 3 failed attempts, page refused, or VLM down over 2 min
 ```
 
-A queue is the set of page rows in one state, so the backlog sits on disk. `degraded` pages keep their layout result without text, marked low confidence. `failed` pages carry an error, and the rest of the job continues. If the file itself cannot be read, the client gets a `job_failed` event.
+A new job first waits for the worker to count its pages, which creates one row per page. A queue is the set of page rows in one state, so the backlog sits on disk. `degraded` pages keep their layout result without text, marked low confidence. `failed` pages carry an error, and the rest of the job continues. If the file itself cannot be read, the client gets a `job_failed` event.
 
 - **One transaction per state change.** It saves the result, the new state and the event together, and only if the page is still in the expected state. Late or duplicate responses are dropped.
 - **No "running" state.** After a SIGKILL, interrupted pages are still queued and finished pages are never redone. A file lock stops a second worker from processing the same pages.
@@ -86,7 +86,7 @@ Layout and the VLM have separate controls, so a struggling VLM does not slow lay
 - **Layout:** 95/s with a burst of 5. 20 calls in flight.
 - **VLM:** 9.5/s with a burst of 1. 30 calls in flight, because 9.5/s × 3 s is about 29.
 - **Slow** means the last 20 calls since a rate cut took over 150 ms (layout) or 4.5 s (VLM) on average.
-- **The rate is halved** at most once per second for 429s and once every 5 s for slow calls.
+- **The rate is halved** at most once per second for 429s and once every 5 s for slow calls. After a 429, sending also pauses for the API's `Retry-After`, up to 60 s.
 - **A 429 does not use up an attempt.** Errors and timeouts do, after a growing delay. Any other 4xx ends the page: `failed` in layout, `degraded` in VLM.
 - **The token is taken right before sending,** because rendering time varies and would bunch calls up.
 
@@ -94,7 +94,8 @@ Layout and the VLM have separate controls, so a struggling VLM does not slow lay
 
 ## 4. Memory limits
 
-- **Rendering:** 2 processes, one page each: at most 27 MB for a PDF page, 64 MB for an image file.
+- **Rendering:** 2 processes, one page each. Measured per page: 16 MB for an A4 PDF page, 77 MB for a 600 DPI scan in a PDF, and up to 192 MB for an image file. Images over 64 MB as pixels are refused (JPEGs are decoded smaller if possible), but converting and resizing need further copies.
+- **Known gap:** two large images at once, such as A4 colour PNGs at 400 DPI, can exceed the `worker`'s limit. Linux then kills a render process. The page is retried, but can end `degraded` or `failed`.
 - **Model calls:** 20 layout and 30 VLM slots, each holding one JPEG of at most 2 MB.
 - **Queue and streams:** page numbers in the queue, one small batch per stream.
 - **`/evaluate`:** at most 25,000 pages, blocks and key-value pairs per request, and 60 MB to score it.
@@ -128,17 +129,17 @@ flowchart TD
   end
 ```
 
-`POST /evaluate` compares output with ground truth and returns CER, WER, IoU and tree edit distance (Zhang-Shasha): the distance and a score, `1 - distance / (n + m)`, with `n` and `m` the total weights.
+`POST /evaluate` compares output with ground truth and returns CER, WER, IoU and tree edit distance (Zhang-Shasha): the distance and a score, `1 - distance / (w₁ + w₂)`, with `w₁` and `w₂` the total weights.
 
-- **Tables:** a grid node stands for all rows and cells, and two grids differ by the rows and cells that differ. For damaged or missing tables, our tests gave the same score as a node per row and cell, with 12 nodes instead of 71 for a 10 × 5 table and 10 other nodes. Nested tables are scored too.
+- **Tables:** a grid node stands for all rows and cells, and two grids differ by the rows and cells that differ. For damaged or missing tables, a prototype gave the same score as a node per row and cell, with 12 nodes instead of 71 for a 10 × 5 table and 10 other nodes. Nested tables are scored too.
 - **Time,** for trees of `n` and `m` nodes: `O(n · m · min(depth, leaves)₁ · min(depth, leaves)₂)`, plus `O(rows₁ · rows₂)` for two uneven grids. No time limit: the slowest shape we found took 36 ms for 51 nodes, but 2.4 s for 151.
-- **Memory:** `O(n · m)`. We compare page by page, with at most 500 nodes per side (under 20 MB). Above that, we compare flat node lists in `O(n + m)`, log a warning and mark the score approximate.
+- **Memory:** `O(n · m)`. We compare page by page, with at most 500 nodes per side (under 20 MB). Above that, we compare flat node lists, with `O(n + m)` memory and `O(n · m)` time. That score can be slightly too high, so we log a warning and mark it approximate.
 
 ## 7. Trade-offs and scale-out
 
 - **SQLite and one worker:** simple recovery and rate limiting, but one machine only.
 - **Python:** best PDF and text libraries, but CPU work needs extra processes.
-- **Waiting during VLM outages:** no quality loss, but late results. Layout has no fallback: 10 s without it cost 3 to 8 of 1,000 pages. A long outage fails them all.
+- **Waiting during VLM outages:** few pages lose their text in a short outage, but results come late, and after 2 minutes waiting pages become `degraded`. Layout has no fallback: 10 s without it cost 3 to 8 of 1,000 pages. A long outage fails them all.
 - **Final results only:** clients never see a page change, but wait longer for the first one.
 
 **Left for later:** letting simple pages skip the VLM, using the PDF's own text on `degraded` pages, duplicate-upload checks, deleting old results, tables that span pages, and detecting nested tables and merged cells. The VLM's markdown does not show where those are.
