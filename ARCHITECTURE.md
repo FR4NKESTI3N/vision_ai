@@ -58,13 +58,12 @@ stateDiagram-v2
   waiting_vlm --> degraded: 3 failed attempts, page refused, or VLM down over 2 min
 ```
 
-A new job first waits for the worker to count its pages, which creates one row per page. A queue is the set of page rows in one state, so the backlog sits on disk. `degraded` pages keep their layout result without text, marked low confidence. `failed` pages carry an error, and the rest of the job continues. If the file itself cannot be read, the client gets a `job_failed` event.
+A new job first waits for the worker to count its pages, which creates one row per page. A queue is the set of page rows in one state, so the backlog sits on disk. `degraded` pages keep their layout result without text and get a lable of low confidence. `failed` pages carry an error, and the rest of the job continues. If the file itself cannot be read, the client gets a `job_failed` event.
 
 - **One transaction per state change.** It saves the result, the new state and the event together, and only if the page is still in the expected state. Late or duplicate responses are dropped.
 - **No "running" state.** After a SIGKILL, interrupted pages are still queued and finished pages are never redone. A file lock stops a second worker from processing the same pages.
-- **Each model call has a key** (job, page, stage). A call cut off by a crash is sent again with the same key, and the mock returns its stored answer. A real model API would need to support this too.
 - **Retries do not hold a slot.** The page returns to its queue with a "not before" time.
-- **Order:** page number, then job age. New jobs start fast, but long ones can wait under a steady stream.
+- **No first come, first serve** The queue is ordered by page number, then job age, so all first pages run before all second pages. In a simulation, a 1-page job uploaded behind 1,000 pages took 2 s instead of 88 s with first come, first served. The cost: a 100-page job during a 2-minute stream of 1-page jobs took 127 s instead of 14 s.
 
 ## 3. Backpressure
 
@@ -90,7 +89,9 @@ Layout and the VLM have separate controls, so a struggling VLM does not slow lay
 - **A 429 does not use up an attempt.** Errors and timeouts do, after a growing delay. Any other 4xx ends the page: `failed` in layout, `degraded` in VLM.
 - **The token is taken right before sending,** because rendering time varies and would bunch calls up.
 
-**Circuit breaker (VLM only):** it opens when half of the last 10 to 20 calls failed, not counting refused pages (400, 413, 422). Then it tests one page every 10 s. Pages wait, and become `degraded` after 2 minutes. Short outages can cost a few pages their text.
+**Circuit breaker (VLM only):** it opens when half of the last 10 to 20 calls failed, not counting refused pages (400, 413, 422). Then it tests one page every 10 s. Pages wait, and become `degraded` after 2 minutes.
+
+**An outage does not use up the waiting pages' attempts.** They stay in the queue as they are, and a test call that fails because the VLM is down costs its page nothing. The test page is picked at random from the first 20, so one bad page cannot keep the breaker open. Only calls made before it opens count as failed attempts, so a short outage can still cost a few pages their text.
 
 ## 4. Memory limits
 
@@ -104,10 +105,18 @@ Hard limits: `api` 200 MB, `worker` 300 MB. Unsynced file data counts, so upload
 
 ## 5. Streaming and crash recovery
 
-Each page is sent once over SSE, as soon as its final result is saved. Pages arrive out of order.
+**Streaming.** Each page is sent over SSE as soon as its final result is saved, so pages arrive out of order.
 
-- **Putting pages in order:** the first event is the "stream header", with page count and buffer window. In page events, `seq` counts events and `in_order_through` marks how far the client can show pages.
-- **Reconnecting:** the client sends its last `seq` as `Last-Event-ID`. Streams survive a worker crash.
+- **Putting pages in order:** the first event is the "stream header", with the page count and the buffer window: `in_order_through` (all pages up to here are final) and `highest_finished`. Every page event carries both again, plus `seq`, a counter without gaps. The client shows pages up to `in_order_through` and holds only finished pages after it. `degraded` and `failed` pages count as final, so they never hold up the rest.
+- **Reconnecting:** the client sends its last `seq` as `Last-Event-ID` and gets every event after it. Events are stored with the results, so a new client can also replay a whole job.
+- **Slow clients block nobody.** A stream reads its next 10 events only when the client has taken the last ones. One database query every 20 ms serves all open streams.
+
+**Crash recovery.** All state is on disk, so a restart needs no special recovery step for pages.
+
+- **The worker dies:** streams stay open in the `api` and go quiet. The new worker reads the same queues and continues with the unfinished pages.
+- **The `api` dies:** the worker keeps processing. Clients reconnect and miss nothing. Uploads that were not complete are deleted and must be sent again.
+- **Tested with SIGKILL** on a 60-page job with 31 pages finished: none of the 31 was called again. The 22 VLM calls in progress were sent once more with the same key, and the mock did the work only once. The client got every page exactly once.
+- **Limit:** a power cut, unlike a SIGKILL, could lose the last few saves. We chose this because syncing every save took 3.9 ms instead of 0.02 ms.
 
 **Observability:** JSON logs carry a trace ID from upload to model call. `/metrics` shows queue depth, worker lag, rate-limit retries and memory.
 
@@ -131,9 +140,28 @@ flowchart TD
 
 `POST /evaluate` compares output with ground truth and returns CER, WER, IoU and tree edit distance (Zhang-Shasha): the distance and a score, `1 - distance / (w₁ + w₂)`, with `w₁` and `w₂` the total weights.
 
-- **Tables:** a grid node stands for all rows and cells, and two grids differ by the rows and cells that differ. For damaged or missing tables, a prototype gave the same score as a node per row and cell, with 12 nodes instead of 71 for a 10 × 5 table and 10 other nodes. Nested tables are scored too.
+### Key idea: a table is one weighted grid node
+
+Big tables are what usually makes a page's tree explode: with a node per row and cell, one table can add thousands of nodes to an `O(n · m)` algorithm. We give every table exactly two nodes, the table and its grid, **however big it is**. Measured on a page with one table and 10 other nodes, with a row missing:
+
+| Table | Nodes: per row and cell | Nodes: grid | Fewer nodes | Time: per row and cell | Time: grid |
+|---|---|---|---|---|---|
+| 10 × 5 | 71 | **12** | 83% | 6 ms | 0.13 ms |
+| 40 × 10 | 451 | **12** | 97% | 366 ms | 0.12 ms |
+| 100 × 10 | 1,111 | **12** | 99% | 2.4 s | 0.13 ms |
+| 1,000 × 20 | 21,011 | **12** | 99.9% | not run, over 3.5 GB (calculated) | 0.14 ms |
+
+Only a page with hundreds of separate blocks can still grow a large tree. Our 1,000 benchmark pages have at most 16 nodes each. With row and cell nodes, 326 of them would pass 50.
+
+- **Errors keep their cost.** The grid weighs as much as its rows and cells, and two grids differ by the rows and cells that differ. Regular tables need only a formula, uneven ones an edit distance over row lengths.
+- **Same score in the usual cases.** The distances above are equal wherever both ran, and a prototype matched on every test page where a row, column, cell or whole table was missing, or a table was read as another block. The score is lower when a table is split or read with a very different shape.
+- **Shape only.** CER and WER cover the cell text. Nested tables are scored too, as blocks under the outer table.
+
+### Complexity
+
 - **Time,** for trees of `n` and `m` nodes: `O(n · m · min(depth, leaves)₁ · min(depth, leaves)₂)`, plus `O(rows₁ · rows₂)` for two uneven grids. No time limit: the slowest shape we found took 36 ms for 51 nodes, but 2.4 s for 151.
-- **Memory:** `O(n · m)`. We compare page by page, with at most 500 nodes per side (under 20 MB). Above that, we compare flat node lists, with `O(n + m)` memory and `O(n · m)` time. That score can be slightly too high, so we log a warning and mark it approximate.
+- **Memory:** `O(n · m)`. We compare page by page, with at most 500 nodes per side (under 20 MB). Above that, we compare flat node lists, with `O(n + m)` memory and `O(n · m)` time. We log a warning and mark that score approximate.
+- **The approximate distance is a guaranteed lower bound.** Any edit of the tree also edits its flat list at the same cost, so the list distance can never exceed the true one. We compute it for two orders, parents first and children first, and take the larger. The score can therefore be too high, but never too low. Our tests check this on 3,000 random pairs of trees.
 
 ## 7. Trade-offs and scale-out
 
@@ -141,9 +169,8 @@ flowchart TD
 - **Python:** best PDF and text libraries, but CPU work needs extra processes.
 - **Waiting during VLM outages:** few pages lose their text in a short outage, but results come late, and after 2 minutes waiting pages become `degraded`. Layout has no fallback: 10 s without it cost 3 to 8 of 1,000 pages. A long outage fails them all.
 - **Final results only:** clients never see a page change, but wait longer for the first one.
+- **No tenants yet:** all jobs share one queue, one VLM rate and the 200-job limit, so one busy tenant can hold up everyone.
 
-**Left for later:** letting simple pages skip the VLM, using the PDF's own text on `degraded` pages, duplicate-upload checks, deleting old results, tables that span pages, and detecting nested tables and merged cells. The VLM's markdown does not show where those are.
+**Left for later:** letting simple pages skip the VLM, using the PDF's own text on `degraded` pages; duplicate-upload checks; deleting old results; tables that span pages; and detecting nested tables and merged cells.
 
 The VLM's rate limit caps throughput, not Python or the single worker. **To scale out** once VLM capacity grows: Redis for queues and shared token buckets, Postgres for jobs, results and events, and object storage for files. Timed page claims replace the file lock. Page states and events stay the same.
-
-**Mock assumptions:** layout also returns block types; the VLM takes the full page image and layout blocks.
