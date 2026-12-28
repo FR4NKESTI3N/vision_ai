@@ -61,9 +61,8 @@ stateDiagram-v2
 A new job first waits for the worker to count its pages, which creates one row per page. A queue is the set of page rows in one state, so the backlog sits on disk. `degraded` pages keep their layout result without text and get a lable of low confidence. `failed` pages carry an error, and the rest of the job continues. If the file itself cannot be read, the client gets a `job_failed` event.
 
 - **One transaction per state change.** It saves the result, the new state and the event together, and only if the page is still in the expected state. Late or duplicate responses are dropped.
-- **No "running" state.** After a SIGKILL, interrupted pages are still queued and finished pages are never redone. A file lock stops a second worker from processing the same pages.
 - **Retries do not hold a slot.** The page returns to its queue with a "not before" time.
-- **No first come, first serve** The queue is ordered by page number, then job age, so all first pages run before all second pages. In a simulation, a 1-page job uploaded behind 1,000 pages took 2 s instead of 88 s with first come, first served. The cost: a 100-page job during a 2-minute stream of 1-page jobs took 127 s instead of 14 s.
+- **No first come, first serve** The queue is ordered by page number, then job age, so all first pages run before all second pages. Simulated, a 1-page job behind 1,000 pages took 2 s instead of 88 s. The cost: a 100-page job in a stream of 1-page jobs took 127 s instead of 14 s.
 
 ## 3. Backpressure
 
@@ -91,14 +90,13 @@ Layout and the VLM have separate controls, so a struggling VLM does not slow lay
 
 **Circuit breaker (VLM only):** it opens when half of the last 10 to 20 calls failed, not counting refused pages (400, 413, 422). Then it tests one page every 10 s. Pages wait, and become `degraded` after 2 minutes.
 
-**An outage does not use up the waiting pages' attempts.** They stay in the queue as they are, and a test call that fails because the VLM is down costs its page nothing. The test page is picked at random from the first 20, so one bad page cannot keep the breaker open. Only calls made before it opens count as failed attempts, so a short outage can still cost a few pages their text.
+**An outage does not use up the waiting pages' attempts.** A failed test call costs its page nothing, and the test page is picked at random from the first 20, so one bad page cannot keep the breaker open. Only calls made before it opens count.
 
 ## 4. Memory limits
 
-- **Rendering:** 2 processes, one page each. Measured per page: 16 MB for an A4 PDF page, 77 MB for a 600 DPI scan in a PDF, and up to 192 MB for an image file. Images over 64 MB as pixels are refused (JPEGs are decoded smaller if possible), but converting and resizing need further copies.
+- **Rendering:** 2 processes, one page each. Measured per page: 16 MB for an A4 PDF page, 77 MB for a 600 DPI scan in a PDF, and up to 192 MB for an image file. Images over 64 MB as pixels are refused (except JPEGs that can be decoded smaller), but converting and resizing need further copies.
 - **Known gap:** two large images at once, such as A4 colour PNGs at 400 DPI, can exceed the `worker`'s limit. Linux then kills a render process. The page is retried, but can end `degraded` or `failed`.
 - **Model calls:** 20 layout and 30 VLM slots, each holding one JPEG of at most 2 MB.
-- **Queue and streams:** page numbers in the queue, one small batch per stream.
 - **`/evaluate`:** at most 25,000 pages, blocks and key-value pairs per request, and 60 MB to score it.
 
 Hard limits: `api` 200 MB, `worker` 300 MB. Unsynced file data counts, so uploads sync every 1 MB.
@@ -111,7 +109,7 @@ Hard limits: `api` 200 MB, `worker` 300 MB. Unsynced file data counts, so upload
 - **Reconnecting:** the client sends its last `seq` as `Last-Event-ID` and gets every event after it. Events are stored with the results, so a new client can also replay a whole job.
 - **Slow clients block nobody.** A stream reads its next 10 events only when the client has taken the last ones. One database query every 20 ms serves all open streams.
 
-**Crash recovery.** All state is on disk, so a restart needs no special recovery step for pages.
+**Crash recovery.** All state is on disk and no page is ever marked "running", so a restart needs no special recovery step. A file lock stops a second worker from processing the same pages.
 
 - **The worker dies:** streams stay open in the `api` and go quiet. The new worker reads the same queues and continues with the unfinished pages.
 - **The `api` dies:** the worker keeps processing. Clients reconnect and miss nothing. Uploads that were not complete are deleted and must be sent again.
@@ -147,27 +145,26 @@ Big tables are what usually makes a page's tree explode: with a node per row and
 | Table | Nodes: per row and cell | Nodes: grid | Fewer nodes | Time: per row and cell | Time: grid |
 |---|---|---|---|---|---|
 | 10 × 5 | 71 | **12** | 83% | 6 ms | 0.13 ms |
-| 40 × 10 | 451 | **12** | 97% | 366 ms | 0.12 ms |
 | 100 × 10 | 1,111 | **12** | 99% | 2.4 s | 0.13 ms |
 | 1,000 × 20 | 21,011 | **12** | 99.9% | not run, over 3.5 GB (calculated) | 0.14 ms |
 
 Only a page with hundreds of separate blocks can still grow a large tree. Our 1,000 benchmark pages have at most 16 nodes each. With row and cell nodes, 326 of them would pass 50.
 
 - **Errors keep their cost.** The grid weighs as much as its rows and cells, and two grids differ by the rows and cells that differ. Regular tables need only a formula, uneven ones an edit distance over row lengths.
-- **Same score in the usual cases.** The distances above are equal wherever both ran, and a prototype matched on every test page where a row, column, cell or whole table was missing, or a table was read as another block. The score is lower when a table is split or read with a very different shape.
+- **Same score in the usual cases.** The distances above are equal wherever both ran, and a prototype matched on every test page with a missing row, column, cell or table. The score is lower when a table is split or read with a very different shape.
 - **Shape only.** CER and WER cover the cell text. Nested tables are scored too, as blocks under the outer table.
 
 ### Complexity
 
 - **Time,** for trees of `n` and `m` nodes: `O(n · m · min(depth, leaves)₁ · min(depth, leaves)₂)`, plus `O(rows₁ · rows₂)` for two uneven grids. No time limit: the slowest shape we found took 36 ms for 51 nodes, but 2.4 s for 151.
 - **Memory:** `O(n · m)`. We compare page by page, with at most 500 nodes per side (under 20 MB). Above that, we compare flat node lists, with `O(n + m)` memory and `O(n · m)` time. We log a warning and mark that score approximate.
-- **The approximate distance is a guaranteed lower bound.** Any edit of the tree also edits its flat list at the same cost, so the list distance can never exceed the true one. We compute it for two orders, parents first and children first, and take the larger. The score can therefore be too high, but never too low. Our tests check this on 3,000 random pairs of trees.
+- **The approximate distance is a guaranteed lower bound.** Any edit of the tree also edits its flat list at the same cost. We take the larger distance of two orders, parents first and children first, so the score can be too high but never too low. Tested on 3,000 random pairs of trees.
 
 ## 7. Trade-offs and scale-out
 
 - **SQLite and one worker:** simple recovery and rate limiting, but one machine only.
 - **Python:** best PDF and text libraries, but CPU work needs extra processes.
-- **Waiting during VLM outages:** few pages lose their text in a short outage, but results come late, and after 2 minutes waiting pages become `degraded`. Layout has no fallback: 10 s without it cost 3 to 8 of 1,000 pages. A long outage fails them all.
+- **Waiting during VLM outages:** in a short one, results come late but few pages lose their text. Layout has no fallback: 10 s without it cost 3 to 8 of 1,000 pages. A long outage fails them all.
 - **Final results only:** clients never see a page change, but wait longer for the first one.
 - **No tenants yet:** all jobs share one queue, one VLM rate and the 200-job limit, so one busy tenant can hold up everyone.
 
