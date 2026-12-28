@@ -1,0 +1,67 @@
+[project]
+name = "ocr-pipeline"
+version = "0.1.0"
+description = "High-throughput OCR pipeline orchestrator"
+requires-python = ">=3.13"
+dependencies = [
+    "aiohttp>=3.14.5",
+    "fastapi>=0.169.1",
+    "httptools>=0.9.0",
+    "numpy>=2.5.5",
+    "orjson>=3.13.0",
+    "pillow>=13.0.0",
+    "prometheus-client>=0.27.0",
+    "psutil>=7.2.2",
+    "pydantic>=2.14.4",
+    "pydantic-settings>=2.16.4",
+    "pypdfium2>=5.16.1",
+    "python-multipart>=0.0.37",
+    "rapidfuzz>=4.0.1",
+    "uvicorn>=0.58.0",
+    "uvloop>=0.24.0",
+]
+
+[project.optional-dependencies]
+# Only for the mock models, the test documents and the benchmark.
+tools = [
+    "reportlab>=5.2.0",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ocr_pipeline"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = ["e2e: starts the api, worker and mock as local processes"]
+
+[tool.ruff]
+line-length = 80
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+# SQL statements may be longer than a line of code.
+"src/ocr_pipeline/store.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.13"
+files = ["src"]
+disallow_untyped_defs = true
+warn_unused_ignores = true
+
+[dependency-groups]
+dev = [
+    "mypy>=2.5.0",
+    "pytest>=9.2.0",
+    "pytest-asyncio>=1.5.0",
+    "ruff>=0.17.8",
+    "types-psutil>=7.2.2.20261223",
+]

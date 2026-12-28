@@ -1,0 +1,95 @@
+name: ocr-pipeline
+
+x-service: &service
+  image: ocr-pipeline:latest
+  pull_policy: never  # it is built here, so do not ask Docker Hub for it
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+x-healthcheck: &healthcheck
+  interval: 10s
+  timeout: 5s
+  retries: 3
+  start_period: 30s
+  start_interval: 1s
+
+services:
+  api:
+    <<: *service
+    build: .  # here only: several services building the same image at once fail
+    command: python -m ocr_pipeline.api
+    ports: ["127.0.0.1:8000:8000"]
+    volumes: ["data:/data"]
+    # Hard limits: 500 MB for api and worker together. Equal values mean no
+    # swap.
+    mem_limit: 200m
+    memswap_limit: 200m
+    # Open uploads and streams get 2 s to end.
+    stop_grace_period: 10s
+    healthcheck:
+      <<: *healthcheck
+      # Bash can open a connection itself. Python would need 11 MB of our limit
+      # for each check.
+      test: &probe
+        - CMD
+        - bash
+        - -c
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/$$HEALTH_PORT &&
+          printf 'GET /healthz HTTP/1.0\r\n\r\n' >&3 &&
+          grep -q '^HTTP/1.. 200' <&3
+    environment:
+      HEALTH_PORT: "8000"
+
+  worker:
+    <<: *service
+    command: python -m ocr_pipeline.worker
+    ports: ["127.0.0.1:8001:8001"]
+    volumes: ["data:/data"]
+    mem_limit: 300m
+    memswap_limit: 300m
+    stop_grace_period: 10s
+    healthcheck:
+      <<: *healthcheck
+      test: *probe
+    environment:
+      HEALTH_PORT: "8001"
+      # Give the memory of freed page images back at once: 30 to 40 MB less at
+      # the peak of two 100-page scans.
+      MALLOC_MMAP_THRESHOLD_: "131072"
+      OCR_LAYOUT__URL: http://mock-models:9000/v1/predict/layout
+      OCR_VLM__URL: http://mock-models:9000/v1/predict/vlm
+
+  mock-models:
+    <<: *service
+    command: python -m ocr_pipeline.mock_models
+    ports: ["127.0.0.1:9000:9000"]
+    stop_grace_period: 10s
+    healthcheck:
+      <<: *healthcheck
+      test: *probe
+    environment:
+      HEALTH_PORT: "9000"
+
+  # Not part of the stack. Run it with: docker compose run --rm benchmark
+  benchmark:
+    <<: *service
+    profiles: [tools]
+    restart: "no"
+    entrypoint:
+      - python
+      - scripts/benchmark.py
+      - --api=http://api:8000
+      - --worker=http://worker:8001
+      - --mock=http://mock-models:9000
+    depends_on:
+      api: {condition: service_healthy}
+      worker: {condition: service_healthy}
+      mock-models: {condition: service_healthy}
+
+volumes:
+  data:
